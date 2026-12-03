@@ -35,7 +35,7 @@ fs.mkdirSync(courseContentDir, { recursive: true });
 const sessions = new Map();
 const port = Number(process.env.PORT) || 3000;
 const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY || '';
-const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'USD').toUpperCase();
+const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'NGN').toUpperCase();
 const publicBaseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${port}`;
 const courses = readJson(coursesFile, []);
 
@@ -119,6 +119,17 @@ function getPaystackSubscriptionCode(data) {
 function getPaystackEventPlanCode(data) {
   return typeof data.plan === 'string' ? data.plan : data.plan?.plan_code || data.plan_code || '';
 }
+function formatCurrency(amount, currency) {
+  if (currency === 'NGN') {
+    return `₦${new Intl.NumberFormat('en-NG', { maximumFractionDigits: 0 }).format(Number(amount))}`;
+  }
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Number(amount));
+}
 function courseById(id) {
   return courses.find(course => course.id === id);
 }
@@ -165,8 +176,8 @@ function publicCourse(course) {
     price: course.price,
     annualPrice: course.annualPrice,
     currency: course.currency,
-    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || paystackCurrency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.price)),
-    displayAnnualPrice: course.annualPrice === null || course.annualPrice === undefined || course.annualPrice === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || paystackCurrency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.annualPrice)),
+    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : formatCurrency(course.price, course.currency || paystackCurrency),
+    displayAnnualPrice: course.annualPrice === null || course.annualPrice === undefined || course.annualPrice === '' ? null : formatCurrency(course.annualPrice, course.currency || paystackCurrency),
     duration: course.duration,
     level: course.level,
     category: course.category,
@@ -429,11 +440,11 @@ const server = http.createServer(async (request, response) => {
     const selectedCourse = courseById(course);
     const amount = Number(billingCycle === 'annual' ? selectedCourse?.annualPrice : selectedCourse?.price);
     if (!selectedCourse?.published || selectedCourse.availableForEnrollment === false || !Number.isFinite(amount)) return sendJson(response, 400, { error: 'Course payment is unavailable.' });
-    if (paystackCurrency !== 'USD' || selectedCourse.currency !== 'USD') return sendJson(response, 503, { error: 'Paystack checkout currency must be USD to match the published prices.' });
+    if (paystackCurrency !== 'NGN' || selectedCourse.currency !== 'NGN') return sendJson(response, 503, { error: 'Paystack checkout currency must be NGN to match the published prices.' });
     if (!paystackSecretKey) return sendJson(response, 503, { error: 'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY to the server environment.' });
     const planEnvironmentKey = `PAYSTACK_PLAN_${({ beginner: 'BEGINNER', advanced: 'ADVANCED', masterclass: 'MASTERCLASS' })[course]}_${billingCycle.toUpperCase()}`;
     const paystackPlanCode = getPaystackPlanCode(course, billingCycle);
-    if (!paystackPlanCode) return sendJson(response, 503, { error: `${billingCycle} USD billing is not configured for this course. Set ${planEnvironmentKey} to its USD Paystack plan code.` });
+    if (!paystackPlanCode) return sendJson(response, 503, { error: `${billingCycle} NGN billing is not configured for this course. Set ${planEnvironmentKey} to its NGN Paystack plan code.` });
     try {
       const reference = `nd_${student.id}_${Date.now()}`;
       const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -444,7 +455,7 @@ const server = http.createServer(async (request, response) => {
           plan: paystackPlanCode,
           reference,
           callback_url: `${publicBaseUrl}/student-dashboard.html?payment=success`,
-          metadata: { studentId: student.id, course, billingCycle, amount: Math.round(amount * 100), currency: 'USD' },
+          metadata: { studentId: student.id, course, billingCycle, amount: Math.round(amount * 100), currency: 'NGN' },
         }),
       });
       const payment = await paystackResponse.json();
@@ -458,7 +469,7 @@ const server = http.createServer(async (request, response) => {
         billingCycle,
         paystackReference: reference,
         paystackExpectedAmount: Math.round(amount * 100),
-        paystackExpectedCurrency: 'USD',
+        paystackExpectedCurrency: 'NGN',
         paystackPlanCode,
       } : item));
       response.writeHead(303, { Location: payment.data.authorization_url });
@@ -517,7 +528,7 @@ const server = http.createServer(async (request, response) => {
             event.data.metadata?.course === student.selectedCourse &&
             event.data.metadata?.billingCycle === student.billingCycle &&
             Number(event.data.metadata?.amount) === Number(student.paystackExpectedAmount) &&
-            String(event.data.metadata?.currency || '').toUpperCase() === 'USD'
+            String(event.data.metadata?.currency || '').toUpperCase() === 'NGN'
           );
           if (Number(event.data.amount) !== Number(expectedAmount) ||
               String(event.data.currency || '').toUpperCase() !== String(expectedCurrency || '').toUpperCase() ||

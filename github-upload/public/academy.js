@@ -1,5 +1,17 @@
 const academyEsc = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
-const academyPrice = course => course.price === null || course.price === undefined || course.price === '' ? '' : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.price));
+const academyPrice = course => {
+  if (course.price === null || course.price === undefined || course.price === '') return '';
+  const currency = course.currency || 'NGN';
+  if (currency === 'NGN') {
+    return `₦${new Intl.NumberFormat('en-NG', { maximumFractionDigits: 0 }).format(Number(course.price))}`;
+  }
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  }).format(Number(course.price));
+};
 const academyMeta = course => [course.duration, course.level, course.category].filter(Boolean);
 const academyStatus = (element, message, state = '') => {
   element.dataset.state = state;
