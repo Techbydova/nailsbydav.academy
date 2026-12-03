@@ -4,9 +4,9 @@ Template Name: Pricing Page
 */
 get_header();
 $pricing = array(
-    array('plan' => 'Beginner', 'monthly' => '$6.33', 'annual' => '$75.91', 'detail' => 'Build your nail-tech foundations with the Beginner course.'),
-    array('plan' => 'Intermediate', 'monthly' => '$7.57', 'annual' => '$90.85', 'detail' => 'Develop your skills further with the Intermediate course.'),
-    array('plan' => 'Master', 'monthly' => '$9.25', 'annual' => '$111.06', 'detail' => 'Advance your technique with the Master course.'),
+    array('plan' => 'Beginner', 'monthly' => '₦8,640', 'annual' => '₦103,680', 'detail' => 'Build your nail-tech foundations with the Beginner course.'),
+    array('plan' => 'Intermediate', 'monthly' => '₦10,340', 'annual' => '₦124,080', 'detail' => 'Develop your skills further with the Intermediate course.'),
+    array('plan' => 'Master', 'monthly' => '₦12,640', 'annual' => '₦151,680', 'detail' => 'Advance your technique with the Master course.'),
 );
 $enrollment_url = function_exists('nailsbydav_get_enrollment_url')
     ? nailsbydav_get_enrollment_url()
