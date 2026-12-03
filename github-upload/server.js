@@ -35,7 +35,7 @@ fs.mkdirSync(courseContentDir, { recursive: true });
 const sessions = new Map();
 const port = Number(process.env.PORT) || 3000;
 const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY || '';
-const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'NGN').toUpperCase();
+const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'USD').toUpperCase();
 const publicBaseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${port}`;
 const courses = readJson(coursesFile, []);
 
@@ -92,10 +92,32 @@ function currentStudent(request) {
   return readJson(studentsFile, []).find(student => student.id === session.studentId) || null;
 }
 function hasPaid(student) {
+  if (student?.subscriptionEndsAt) return new Date(student.subscriptionEndsAt).getTime() > Date.now();
   return String(student?.paymentStatus || '').toUpperCase() === 'COMPLETE';
 }
 function paymentCheckoutUrl(student) {
-  return `/api/paystack/checkout?course=${encodeURIComponent(student.selectedCourse || 'beginner')}`;
+  return `/api/paystack/checkout?course=${encodeURIComponent(student.selectedCourse || 'beginner')}&billing=${encodeURIComponent(student.billingCycle || 'monthly')}`;
+}
+function getPaystackPlanCode(courseId, billingCycle) {
+  const courseKey = { beginner: 'BEGINNER', advanced: 'ADVANCED', masterclass: 'MASTERCLASS' }[courseId];
+  return courseKey ? process.env[`PAYSTACK_PLAN_${courseKey}_${billingCycle.toUpperCase()}`] || '' : '';
+}
+function subscriptionPeriodEnd(start, billingCycle) {
+  const end = new Date(start);
+  const day = end.getUTCDate();
+  end.setUTCDate(1);
+  end.setUTCMonth(end.getUTCMonth() + (billingCycle === 'annual' ? 12 : 1));
+  const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1, 0)).getUTCDate();
+  end.setUTCDate(Math.min(day, lastDay));
+  return end;
+}
+function getPaystackSubscriptionCode(data) {
+  return typeof data.subscription === 'string'
+    ? data.subscription
+    : data.subscription?.subscription_code || data.subscription_code || '';
+}
+function getPaystackEventPlanCode(data) {
+  return typeof data.plan === 'string' ? data.plan : data.plan?.plan_code || data.plan_code || '';
 }
 function courseById(id) {
   return courses.find(course => course.id === id);
@@ -141,8 +163,10 @@ function publicCourse(course) {
     description: course.description,
     overview: course.overview || course.description || course.shortDescription,
     price: course.price,
+    annualPrice: course.annualPrice,
     currency: course.currency,
-    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || paystackCurrency, maximumFractionDigits: 0 }).format(Number(course.price)),
+    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || paystackCurrency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.price)),
+    displayAnnualPrice: course.annualPrice === null || course.annualPrice === undefined || course.annualPrice === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || paystackCurrency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.annualPrice)),
     duration: course.duration,
     level: course.level,
     category: course.category,
@@ -372,11 +396,12 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname === '/api/auth/signup' && request.method === 'POST') {
     try {
       const body = await readBody(request);
-      const name = String(body.name || '').trim(), email = String(body.email || '').trim().toLowerCase(), phone = String(body.phone || '').trim(), password = String(body.password || ''), selectedCourse = String(body.course || '').trim();
+      const name = String(body.name || '').trim(), email = String(body.email || '').trim().toLowerCase(), phone = String(body.phone || '').trim(), password = String(body.password || ''), selectedCourse = String(body.course || '').trim(), billingCycle = String(body.billingCycle || 'monthly').trim().toLowerCase();
+      if (!['monthly', 'annual'].includes(billingCycle)) return sendJson(response, 400, { error: 'Please choose a valid billing cycle.' });
       if (!name || !/^\S+@\S+\.\S+$/.test(email) || !phone || !courses.some(course => course.id === selectedCourse && course.published && course.availableForEnrollment !== false) || password.length < 8) return sendJson(response, 400, { error: 'Please complete every field, choose a course, and use a password with at least 8 characters.' });
       const students = readJson(studentsFile, []);
       if (students.some(student => student.email === email)) return sendJson(response, 409, { error: 'An account already exists for this email. Please log in.' });
-      const student = { id: `student_${crypto.randomUUID()}`, name, email, phone, selectedCourse, paymentStatus: 'pending', password: hashPassword(password), progress: {}, createdAt: new Date().toISOString(), lastLoginAt: new Date().toISOString() };
+      const student = { id: `student_${crypto.randomUUID()}`, name, email, phone, selectedCourse, billingCycle, paymentStatus: 'pending', password: hashPassword(password), progress: {}, createdAt: new Date().toISOString(), lastLoginAt: new Date().toISOString() };
       students.push(student); writeJson(studentsFile, students); beginSession(response, student.id);
       return sendJson(response, 201, { paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student), user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not create your account. Please try again.' }); }
@@ -398,14 +423,17 @@ const server = http.createServer(async (request, response) => {
     const student = currentStudent(request); if (!student) return sendJson(response, 401, { error: 'Please log in.' }); if (!hasPaid(student)) return sendJson(response, 402, { error: 'Payment is required before entering the Student Area.', paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student) }); return sendJson(response, 200, { user: studentView(student) });
   }
   if (url.pathname === '/api/paystack/checkout' && request.method === 'GET') {
-    const student = currentStudent(request), course = url.searchParams.get('course') || student?.selectedCourse || 'beginner';
+    const student = currentStudent(request), course = url.searchParams.get('course') || student?.selectedCourse || 'beginner', billingCycle = (url.searchParams.get('billing') || student?.billingCycle || 'monthly').toLowerCase();
     if (!student) return sendJson(response, 401, { error: 'Please register or log in before paying.' });
+    if (!['monthly', 'annual'].includes(billingCycle)) return sendJson(response, 400, { error: 'Please choose a valid billing cycle.' });
     const selectedCourse = courseById(course);
-    if (!selectedCourse?.published || selectedCourse.availableForEnrollment === false || !Number.isFinite(Number(selectedCourse.price))) return sendJson(response, 400, { error: 'Course payment is unavailable.' });
+    const amount = Number(billingCycle === 'annual' ? selectedCourse?.annualPrice : selectedCourse?.price);
+    if (!selectedCourse?.published || selectedCourse.availableForEnrollment === false || !Number.isFinite(amount)) return sendJson(response, 400, { error: 'Course payment is unavailable.' });
+    if (paystackCurrency !== 'USD' || selectedCourse.currency !== 'USD') return sendJson(response, 503, { error: 'Paystack checkout currency must be USD to match the published prices.' });
     if (!paystackSecretKey) return sendJson(response, 503, { error: 'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY to the server environment.' });
-    const planEnvironmentKey = `PAYSTACK_PLAN_${selectedCourse.id.replace(/[^a-z0-9]/gi, '_').toUpperCase()}`;
-    const paystackPlanCode = process.env[planEnvironmentKey] || '';
-    if (!paystackPlanCode) return sendJson(response, 503, { error: `Monthly billing is not configured for this course. Set ${planEnvironmentKey} to its Paystack plan code.` });
+    const planEnvironmentKey = `PAYSTACK_PLAN_${({ beginner: 'BEGINNER', advanced: 'ADVANCED', masterclass: 'MASTERCLASS' })[course]}_${billingCycle.toUpperCase()}`;
+    const paystackPlanCode = getPaystackPlanCode(course, billingCycle);
+    if (!paystackPlanCode) return sendJson(response, 503, { error: `${billingCycle} USD billing is not configured for this course. Set ${planEnvironmentKey} to its USD Paystack plan code.` });
     try {
       const reference = `nd_${student.id}_${Date.now()}`;
       const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -416,7 +444,7 @@ const server = http.createServer(async (request, response) => {
           plan: paystackPlanCode,
           reference,
           callback_url: `${publicBaseUrl}/student-dashboard.html?payment=success`,
-          metadata: { studentId: student.id, course },
+          metadata: { studentId: student.id, course, billingCycle, amount: Math.round(amount * 100), currency: 'USD' },
         }),
       });
       const payment = await paystackResponse.json();
@@ -424,7 +452,15 @@ const server = http.createServer(async (request, response) => {
         throw new Error(payment.message || 'Paystack rejected the transaction.');
       }
       const students = readJson(studentsFile, []);
-      writeJson(studentsFile, students.map(item => item.id === student.id ? { ...item, selectedCourse: course, paystackReference: reference } : item));
+      writeJson(studentsFile, students.map(item => item.id === student.id ? {
+        ...item,
+        selectedCourse: course,
+        billingCycle,
+        paystackReference: reference,
+        paystackExpectedAmount: Math.round(amount * 100),
+        paystackExpectedCurrency: 'USD',
+        paystackPlanCode,
+      } : item));
       response.writeHead(303, { Location: payment.data.authorization_url });
       return response.end();
     } catch (error) {
@@ -440,12 +476,75 @@ const server = http.createServer(async (request, response) => {
         return sendJson(response, 400, { error: 'Invalid Paystack webhook signature.' });
       }
       const event = JSON.parse(raw.toString('utf8'));
+      if (event.event === 'subscription.create') {
+        const planCode = getPaystackEventPlanCode(event.data || {});
+        const subscriptionCode = getPaystackSubscriptionCode(event.data || {});
+        const email = String(event.data?.customer?.email || '').toLowerCase();
+        if (planCode && subscriptionCode && email) {
+          const students = readJson(studentsFile, []);
+          const matches = students.map((item, studentIndex) => ({ item, studentIndex })).filter(({ item }) =>
+            item.email === email && item.paystackPlanCode === planCode && (item.paystackReference || item.subscriptionStatus === 'ACTIVE')
+          );
+          if (matches.length === 1) {
+            students[matches[0].studentIndex].paystackSubscriptionCode = subscriptionCode;
+            writeJson(studentsFile, students);
+          }
+        }
+        return sendJson(response, 200, { received: true });
+      }
       if (event.event === 'charge.success' && event.data?.status === 'success') {
         const students = readJson(studentsFile, []);
-        const index = students.findIndex(item => item.paystackReference === event.data.reference || item.id === event.data.metadata?.studentId);
+        const subscriptionCode = getPaystackSubscriptionCode(event.data);
+        const eventPlanCode = getPaystackEventPlanCode(event.data);
+        let index = students.findIndex(item => item.paystackReference === event.data.reference);
+        const isInitialPayment = index >= 0;
+        if (!isInitialPayment && subscriptionCode) {
+          index = students.findIndex(item => item.paystackSubscriptionCode === subscriptionCode);
+        }
+        if (!isInitialPayment && index < 0 && !subscriptionCode && eventPlanCode) {
+          const email = String(event.data.customer?.email || '').toLowerCase();
+          const matches = students.map((item, studentIndex) => ({ item, studentIndex })).filter(({ item }) =>
+            item.email === email && item.subscriptionStatus === 'ACTIVE' && item.paystackPlanCode === eventPlanCode
+          );
+          if (matches.length === 1) index = matches[0].studentIndex;
+        }
         if (index >= 0) {
+          const student = students[index];
+          const expectedAmount = isInitialPayment ? student.paystackExpectedAmount : student.paystackSubscriptionExpectedAmount;
+          const expectedCurrency = isInitialPayment ? student.paystackExpectedCurrency : student.paystackSubscriptionExpectedCurrency;
+          const metadataMatches = !isInitialPayment || (
+            event.data.metadata?.studentId === student.id &&
+            event.data.metadata?.course === student.selectedCourse &&
+            event.data.metadata?.billingCycle === student.billingCycle &&
+            Number(event.data.metadata?.amount) === Number(student.paystackExpectedAmount) &&
+            String(event.data.metadata?.currency || '').toUpperCase() === 'USD'
+          );
+          if (Number(event.data.amount) !== Number(expectedAmount) ||
+              String(event.data.currency || '').toUpperCase() !== String(expectedCurrency || '').toUpperCase() ||
+              !metadataMatches ||
+              (eventPlanCode && eventPlanCode !== student.paystackPlanCode)) {
+            return sendJson(response, 400, { error: 'Paystack payment details did not match the pending subscription.' });
+          }
+
+          const now = new Date();
+          const billingCycle = student.billingCycle === 'annual' ? 'annual' : 'monthly';
+          const existingEnd = new Date(student.subscriptionEndsAt || 0);
+          const periodStart = !isInitialPayment && existingEnd.getTime() > now.getTime() ? existingEnd : now;
+          const expires = subscriptionPeriodEnd(periodStart, billingCycle);
+          students[index].subscriptionStatus = 'ACTIVE';
+          students[index].subscriptionStartsAt = students[index].subscriptionStartsAt || now.toISOString();
+          students[index].subscriptionEndsAt = expires.toISOString();
+          students[index].subscriptionBillingCycle = billingCycle;
           students[index].paymentStatus = 'COMPLETE';
           students[index].paymentReference = event.data.reference;
+          if (subscriptionCode) students[index].paystackSubscriptionCode = subscriptionCode;
+          if (isInitialPayment) {
+            students[index].paystackSubscriptionExpectedAmount = student.paystackExpectedAmount;
+            students[index].paystackSubscriptionExpectedCurrency = student.paystackExpectedCurrency;
+          }
+          students[index].paystackReference = null;
+          students[index].paystackExpectedAmount = null;
+          students[index].paystackExpectedCurrency = null;
           writeJson(studentsFile, students);
         }
       }
