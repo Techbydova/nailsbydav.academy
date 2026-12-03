@@ -24,20 +24,25 @@ Configure these environment variables before accepting payments:
 PAYSTACK_SECRET_KEY=sk_test_your-secret-key
 PAYSTACK_CURRENCY=USD
 PUBLIC_BASE_URL=https://nailsbydav.academy
-PAYSTACK_PLAN_BEGINNER=plan_code_from_paystack
-PAYSTACK_PLAN_ADVANCED=plan_code_from_paystack
-PAYSTACK_PLAN_MASTERCLASS=plan_code_from_paystack
+PAYSTACK_PLAN_BEGINNER_MONTHLY=plan_code_from_paystack
+PAYSTACK_PLAN_BEGINNER_ANNUAL=plan_code_from_paystack
+PAYSTACK_PLAN_ADVANCED_MONTHLY=plan_code_from_paystack
+PAYSTACK_PLAN_ADVANCED_ANNUAL=plan_code_from_paystack
+PAYSTACK_PLAN_MASTERCLASS_MONTHLY=plan_code_from_paystack
+PAYSTACK_PLAN_MASTERCLASS_ANNUAL=plan_code_from_paystack
 ```
 
 Use your Paystack test secret key while testing. Create a webhook endpoint at
 `/api/paystack/webhook` in Paystack. Paystack signs webhook requests with your
 secret key; the server verifies that signature before granting access.
 `PUBLIC_BASE_URL` must be a public HTTPS URL for the payment callback.
-Create monthly USD plans in Paystack for $15 Beginner, $20 Intermediate, and $25
-Master access, then set the corresponding plan codes above. The existing course
-IDs are retained: `ADVANCED` is the Intermediate plan and `MASTERCLASS` is the
-Master plan. Checkout remains unavailable for monthly billing until each plan
-code is configured.
+Create USD subscription plans in Paystack with these amounts and intervals:
+Beginner $6.33 monthly / $75.91 annually, Intermediate $7.57 monthly / $90.85
+annually, and Master $9.25 monthly / $111.06 annually. Set all six plan codes
+above in the server environment. `ADVANCED` is the Intermediate course ID and
+`MASTERCLASS` is the Master course ID. NGN plan codes are not compatible with
+these USD prices. Checkout remains unavailable for a course and cycle until its
+matching USD plan code is configured.
 
 ## Backend routes
 

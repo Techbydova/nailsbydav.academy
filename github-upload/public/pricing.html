@@ -39,7 +39,7 @@
     </section>
 
     <section class="billing-note">
-      <strong>USD Pricing:</strong> Prices below show monthly and annual options. Confirm that checkout is configured for these amounts and billing intervals before accepting payments.
+      <strong>USD Pricing:</strong> Choose monthly or annual access. Checkout uses the matching Paystack USD subscription plan.
     </section>
 
     <section class="pricing-cards" aria-label="NailsByDav course pricing">
@@ -53,7 +53,10 @@
           <li>Access to the Beginner course learning pathway and progress tracking.</li>
         </ul>
         <p class="pricing-footnote">Annual option: $75.91 per year.</p>
-        <button class="button button-dark" type="button" data-enroll-course="beginner">Choose Beginner</button>
+        <div class="pricing-actions">
+          <button class="button button-dark" type="button" data-enroll-course="beginner" data-billing="monthly">Monthly</button>
+          <button class="button button-light" type="button" data-enroll-course="beginner" data-billing="annual">Annual</button>
+        </div>
       </article>
 
       <article class="pricing-card featured">
@@ -66,7 +69,10 @@
           <li>Includes structured course content and practical guidance for ongoing development.</li>
         </ul>
         <p class="pricing-footnote">Annual option: $90.85 per year.</p>
-        <button class="button button-light" type="button" data-enroll-course="advanced">Choose Intermediate</button>
+        <div class="pricing-actions">
+          <button class="button button-light" type="button" data-enroll-course="advanced" data-billing="monthly">Monthly</button>
+          <button class="button button-light" type="button" data-enroll-course="advanced" data-billing="annual">Annual</button>
+        </div>
       </article>
 
       <article class="pricing-card">
@@ -79,7 +85,10 @@
           <li>Includes the Master course pathway available in the current academy catalog.</li>
         </ul>
         <p class="pricing-footnote">Annual option: $111.06 per year.</p>
-        <button class="button button-dark" type="button" data-enroll-course="masterclass">Choose Master</button>
+        <div class="pricing-actions">
+          <button class="button button-dark" type="button" data-enroll-course="masterclass" data-billing="monthly">Monthly</button>
+          <button class="button button-light" type="button" data-enroll-course="masterclass" data-billing="annual">Annual</button>
+        </div>
       </article>
     </section>
 
