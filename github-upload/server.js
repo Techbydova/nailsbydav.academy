@@ -39,7 +39,11 @@ const contactsFile = path.join(dataDir, 'contacts.json');
 const studentsFile = path.join(dataDir, 'students.json');
 const coursesFile = path.join(dataDir, 'courses.json');
 const databaseUrl = String(process.env.DATABASE_URL || '').trim();
-const databasePool = databaseUrl ? new Pool({ connectionString: databaseUrl, ssl: { rejectUnauthorized: true }, max: 3 }) : null;
+const databasePool = databaseUrl ? new Pool({
+  connectionString: databaseUrl,
+  ssl: { ca: fs.readFileSync(path.join(root, 'supabase-prod-ca-2021.crt')), rejectUnauthorized: true },
+  max: 3
+}) : null;
 const databaseState = new Map();
 const databaseWrites = new Map();
 fs.mkdirSync(uploadDir, { recursive: true });
