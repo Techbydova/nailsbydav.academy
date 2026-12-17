@@ -49,6 +49,7 @@
                     <label>Billing cycle<select name="billingCycle" required><option value="monthly">Monthly</option><option value="annual">Annual</option></select></label>
                     <label>Password<input name="password" type="password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters"></label>
                     <label>Confirm password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required placeholder="Repeat your password"></label>
+                    <label class="agreement-check"><input name="termsAccepted" type="checkbox" required><span>I agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a> and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
                     <button class="button button-dark" type="submit">Register and continue ↗</button>
                     <p class="form-message" role="status"></p>
                 </form>
