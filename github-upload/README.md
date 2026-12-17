@@ -25,7 +25,15 @@ Configure these environment variables before accepting payments:
 PADDLE_ENVIRONMENT=sandbox
 PADDLE_CLIENT_TOKEN=test_your-client-token
 PADDLE_WEBHOOK_SECRET=pdl_ntfset_your-notification-destination-secret
+DATABASE_URL=postgresql://postgres.<project-ref>:<password>@<pooler-host>:6543/postgres
 ```
+
+The server uses PostgreSQL for student accounts, bookings, and contact requests
+when `DATABASE_URL` is set. On first startup it creates its state table and
+imports matching JSON records only when a database record is absent. Set the
+Supabase connection string as the `DATABASE_URL` secret in Render; never commit
+it. Production startup fails if this setting is missing, so requests cannot
+silently write account data to Render's temporary filesystem.
 
 The six Sandbox price IDs created for Beginner, Intermediate, and Master
 monthly and annual subscriptions are configured in `subscription-utils.js`.
@@ -50,9 +58,14 @@ Paddle; existing Paystack subscriptions are not automatically canceled.
 - `GET /api/courses` - academy course catalog
 - `GET /api/courses/:courseId` - public course details by ID or slug; lesson content and private materials are not returned
 - `GET /api/services` - salon service catalog
-- `POST /api/bookings` - saves appointment requests to `data/bookings.json`
+- `POST /api/bookings` - saves appointment requests to PostgreSQL (or local JSON during local development)
 - `POST /api/student/courses/:courseId/complete` - records the next course lesson for a logged-in, paid student
 
-Academy course records live in `data/courses.json`. Existing student enrollments keep their course IDs (`beginner`, `masterclass`, `advanced`, and `professional`); student accounts and numeric course progress remain in `data/students.json`. The public catalog and course detail page use the shared course records, while full lesson records and materials are included only in authenticated paid-student responses.
+Academy course records live in `data/courses.json`. Existing student enrollments
+keep their course IDs (`beginner`, `masterclass`, `advanced`, and `professional`);
+student accounts and numeric course progress are stored in PostgreSQL when
+`DATABASE_URL` is configured. The public catalog and course detail page use the
+shared course records, while full lesson records and materials are included only
+in authenticated paid-student responses.
 
 Booking payload fields: `name`, `email`, `service`, and `date`. The optional `message` field is also preserved.

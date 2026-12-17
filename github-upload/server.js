@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
+const { Pool } = require('pg');
 const {
   hasPaidForAccess: hasPaid,
   getSubscriptionPeriodEnd,
@@ -37,6 +38,10 @@ const bookingsFile = path.join(dataDir, 'bookings.json');
 const contactsFile = path.join(dataDir, 'contacts.json');
 const studentsFile = path.join(dataDir, 'students.json');
 const coursesFile = path.join(dataDir, 'courses.json');
+const databaseUrl = String(process.env.DATABASE_URL || '').trim();
+const databasePool = databaseUrl ? new Pool({ connectionString: databaseUrl, ssl: { rejectUnauthorized: true }, max: 3 }) : null;
+const databaseState = new Map();
+const databaseWrites = new Map();
 fs.mkdirSync(uploadDir, { recursive: true });
 fs.mkdirSync(courseContentDir, { recursive: true });
 const sessions = new Map();
@@ -79,9 +84,48 @@ async function readBody(request) {
 }
 
 function readJson(file, fallback) {
+  const key = path.basename(file, '.json');
+  if (databaseState.has(key)) return databaseState.get(key);
   try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback; } catch { return fallback; }
 }
-function writeJson(file, data) { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(data, null, 2)); }
+function writeJson(file, data) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const key = path.basename(file, '.json');
+  databaseState.set(key, data);
+  if (!databasePool) { fs.writeFileSync(file, JSON.stringify(data, null, 2)); return Promise.resolve(); }
+  const previous = databaseWrites.get(key) || Promise.resolve();
+  const next = previous.catch(() => {}).then(() => databasePool.query(
+    'INSERT INTO nailsbydav_app_state (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()',
+    [key, JSON.stringify(data)]
+  ));
+  databaseWrites.set(key, next);
+  return next;
+}
+async function initializeDatabase() {
+  if (!databasePool) {
+    if (process.env.NODE_ENV === 'production' || process.env.RENDER === 'true') {
+      throw new Error('DATABASE_URL is required in production to keep account and booking data durable.');
+    }
+    return;
+  }
+  await databasePool.query(`CREATE TABLE IF NOT EXISTS nailsbydav_app_state (
+    key text PRIMARY KEY,
+    value jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT NOW()
+  )`);
+  for (const [key, file] of [['students', studentsFile], ['bookings', bookingsFile], ['contacts', contactsFile]]) {
+    const result = await databasePool.query('SELECT value FROM nailsbydav_app_state WHERE key = $1', [key]);
+    if (result.rowCount) databaseState.set(key, result.rows[0].value);
+    else {
+      let legacy = [];
+      try { if (fs.existsSync(file)) legacy = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { throw new Error(`Could not read legacy ${key} data: ${error.message}`); }
+      await databasePool.query('INSERT INTO nailsbydav_app_state (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO NOTHING', [key, JSON.stringify(legacy)]);
+      const seeded = await databasePool.query('SELECT value FROM nailsbydav_app_state WHERE key = $1', [key]);
+      databaseState.set(key, seeded.rows[0].value);
+    }
+  }
+  console.log('PostgreSQL persistence initialized.');
+}
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString('hex') };
 }
@@ -357,10 +401,9 @@ const server = http.createServer(async (request, response) => {
       const booking = await readBody(request);
       const required = ['name', 'email', 'service', 'date'];
       if (required.some(field => !String(booking[field] || '').trim())) return sendJson(response, 400, { error: 'Please complete all required fields.' });
-      fs.mkdirSync(dataDir, { recursive: true });
-      const existing = fs.existsSync(bookingsFile) ? JSON.parse(fs.readFileSync(bookingsFile, 'utf8')) : [];
+      const existing = readJson(bookingsFile, []);
       const saved = { id: `booking_${Date.now()}`, ...booking, createdAt: new Date().toISOString() };
-      fs.writeFileSync(bookingsFile, JSON.stringify([...existing, saved], null, 2));
+      await writeJson(bookingsFile, [...existing, saved]);
       return sendJson(response, 201, { message: 'Your request is in. We will confirm your appointment shortly.', booking: saved });
     } catch (error) {
       return sendJson(response, 400, { error: error.message });
@@ -372,10 +415,9 @@ const server = http.createServer(async (request, response) => {
       const contact = await readBody(request);
       const required = ['name', 'email', 'topic', 'message'];
       if (required.some(field => !String(contact[field] || '').trim())) return sendJson(response, 400, { error: 'Please complete all required fields.' });
-      fs.mkdirSync(dataDir, { recursive: true });
-      const existing = fs.existsSync(contactsFile) ? JSON.parse(fs.readFileSync(contactsFile, 'utf8')) : [];
+      const existing = readJson(contactsFile, []);
       const saved = { id: `contact_${Date.now()}`, ...contact, createdAt: new Date().toISOString() };
-      fs.writeFileSync(contactsFile, JSON.stringify([...existing, saved], null, 2));
+      await writeJson(contactsFile, [...existing, saved]);
       return sendJson(response, 201, { message: 'Thanks, your enquiry is in. We will be in touch soon.', contact: saved });
     } catch (error) {
       return sendJson(response, 400, { error: error.message });
@@ -408,7 +450,7 @@ const server = http.createServer(async (request, response) => {
         createdAt: new Date().toISOString(),
         lastLoginAt: new Date().toISOString()
       };
-      students.push(student); writeJson(studentsFile, students); beginSession(response, student.id);
+      students.push(student); await writeJson(studentsFile, students); beginSession(response, student.id);
       return sendJson(response, 201, { paymentRequired: true, user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not create your account. Please try again.' }); }
   }
@@ -417,7 +459,7 @@ const server = http.createServer(async (request, response) => {
       const body = await readBody(request), email = String(body.email || '').trim().toLowerCase(), password = String(body.password || '');
       const students = readJson(studentsFile, []), student = students.find(item => item.email === email);
       if (!student || !passwordMatches(password, student)) return sendJson(response, 401, { error: 'The email or password is incorrect.' });
-      student.lastLoginAt = new Date().toISOString(); writeJson(studentsFile, students); beginSession(response, student.id);
+      student.lastLoginAt = new Date().toISOString(); await writeJson(studentsFile, students); beginSession(response, student.id);
       if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before entering the Student Area.', paymentRequired: true });
       return sendJson(response, 200, { user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not sign you in. Please try again.' }); }
@@ -463,6 +505,7 @@ const server = http.createServer(async (request, response) => {
 
       const data = event.data;
       const customData = data.custom_data || {};
+      const customerEmail = String(data.customer?.email || data.customer_email || data.billing_details?.email || '').trim().toLowerCase();
       const subscriptionId = eventType.startsWith('subscription.') ? data.id : data.subscription_id;
       const priceId = (Array.isArray(data.items) ? data.items : [])
         .map(item => item.price_id || item.price?.id)
@@ -471,10 +514,13 @@ const server = http.createServer(async (request, response) => {
       const students = readJson(studentsFile, []);
       const customStudentIndex = customData.studentId ? students.findIndex(item => item.id === customData.studentId) : -1;
       const subscriptionStudentIndex = subscriptionId ? students.findIndex(item => item.paddleSubscriptionId === subscriptionId) : -1;
-      if (customStudentIndex >= 0 && subscriptionStudentIndex >= 0 && customStudentIndex !== subscriptionStudentIndex) {
+      const emailStudentIndex = customerEmail ? students.findIndex(item => item.email === customerEmail) : -1;
+      if ((customStudentIndex >= 0 && subscriptionStudentIndex >= 0 && customStudentIndex !== subscriptionStudentIndex) ||
+          (customStudentIndex >= 0 && emailStudentIndex >= 0 && customStudentIndex !== emailStudentIndex) ||
+          (subscriptionStudentIndex >= 0 && emailStudentIndex >= 0 && subscriptionStudentIndex !== emailStudentIndex)) {
         return sendJson(response, 400, { error: 'Paddle webhook student and subscription did not match.' });
       }
-      const index = customStudentIndex >= 0 ? customStudentIndex : subscriptionStudentIndex;
+      const index = customStudentIndex >= 0 ? customStudentIndex : subscriptionStudentIndex >= 0 ? subscriptionStudentIndex : emailStudentIndex;
       if (index < 0) return sendJson(response, 200, { received: true });
 
       const student = students[index];
@@ -550,7 +596,7 @@ const server = http.createServer(async (request, response) => {
       }
       student.paddleEventIds = [...processedEvents, event.event_id].slice(-500);
       students[index] = student;
-      writeJson(studentsFile, students);
+      await writeJson(studentsFile, students);
       return sendJson(response, 200, { received: true });
     } catch (error) {
       return sendJson(response, 400, { error: `Invalid Paddle webhook: ${error.message}` });
@@ -576,7 +622,7 @@ const server = http.createServer(async (request, response) => {
           );
           if (matches.length === 1) {
             students[matches[0].studentIndex].paystackSubscriptionCode = subscriptionCode;
-            writeJson(studentsFile, students);
+            await writeJson(studentsFile, students);
           }
         }
         return sendJson(response, 200, { received: true });
@@ -628,7 +674,7 @@ const server = http.createServer(async (request, response) => {
           students[index].paystackReference = null;
           students[index].paystackExpectedAmount = null;
           students[index].paystackExpectedCurrency = null;
-          writeJson(studentsFile, students);
+          await writeJson(studentsFile, students);
         }
       }
       return sendJson(response, 200, { received: true });
@@ -648,7 +694,7 @@ const server = http.createServer(async (request, response) => {
       const students = readJson(studentsFile, []);
       if (students.some(item => item.id !== student.id && item.email === email)) return sendJson(response, 409, { error: 'That email address is already in use.' });
       student.name = name; student.email = email; student.phone = phone;
-      const index = students.findIndex(item => item.id === student.id); students[index] = student; writeJson(studentsFile, students);
+      const index = students.findIndex(item => item.id === student.id); students[index] = student; await writeJson(studentsFile, students);
       return sendJson(response, 200, { message: 'Profile updated successfully.', user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not update your profile.' }); }
   }
@@ -666,7 +712,7 @@ const server = http.createServer(async (request, response) => {
     if (currentLessons >= lessonCount) return sendJson(response, 400, { error: 'All lessons in this course are already complete.' });
     student.progress[courseId] = currentLessons + 1;
     const students = readJson(studentsFile, []), index = students.findIndex(item => item.id === student.id);
-    students[index] = student; writeJson(studentsFile, students);
+    students[index] = student; await writeJson(studentsFile, students);
     return sendJson(response, 200, { user: studentView(student) });
   }
   const lessonCompleteMatch = url.pathname.match(/^\/api\/student\/courses\/([a-z-]+)\/lessons\/(\d+)\/complete$/);
@@ -680,11 +726,14 @@ const server = http.createServer(async (request, response) => {
     const currentProgress = student.progress && typeof student.progress[courseId] === 'number' ? student.progress[courseId] : 0;
     if (lessonNumber > currentProgress + 1) return sendJson(response, 403, { error: 'Complete the previous lesson first.' });
     student.progress = student.progress || {}; student.progress[courseId] = lessonNumber;
-    const students = readJson(studentsFile, []), index = students.findIndex(item => item.id === student.id); students[index] = student; writeJson(studentsFile, students);
+    const students = readJson(studentsFile, []), index = students.findIndex(item => item.id === student.id); students[index] = student; await writeJson(studentsFile, students);
     return sendJson(response, 200, { user: studentView(student) });
   }
 
   serveFile(request, response, url.pathname);
 });
 
-server.listen(port, () => console.log(`NailsByDav running at http://localhost:${port}`));
+initializeDatabase().then(() => server.listen(port, () => console.log(`NailsByDav running at http://localhost:${port}`))).catch(error => {
+  console.error('Could not initialize durable storage:', error.message);
+  process.exit(1);
+});
