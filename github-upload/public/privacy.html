@@ -54,13 +54,13 @@
         <p>A session cookie named <strong>nd_session</strong> is used to maintain authenticated student access. The cookie is marked HttpOnly and SameSite=Lax, and it is valid for a limited session period.</p>
 
         <h3>4. Payment and subscriber data</h3>
-        <p>The current implementation uses a Paystack payment integration for student checkout and subscription process steps. Payment provider details, transaction references, billing status, and subscription dates are stored on the site for access and verification purposes. The website does not keep full card data on-site for the checkout flow; card details are handled by the payment provider.</p>
+        <p>The current implementation uses Paddle for new student checkout and subscription processing. Payment provider identifiers, transaction references, billing status, and subscription dates are stored on the site for access and verification purposes. The website does not keep full card data on-site for the checkout flow; card details are handled by the payment provider. Existing Paystack subscriptions, if any, may continue through Paystack during migration.</p>
         <p>We may also share the information required to complete a payment, verify a subscription, or resolve a failed transaction with the payment provider and any processor that the active payment configuration requires.</p>
 
         <h3>5. Third parties and data sharing</h3>
         <p>We may share personal data with the following categories of service providers where required to operate the website and process transactions:</p>
         <ul>
-          <li>Payment providers, such as Paystack, where the payment and subscription flow is managed.</li>
+          <li>Payment providers, including Paddle for new checkouts and Paystack for any existing subscriptions during migration.</li>
           <li>Hosting and technical service providers used to keep the website online.</li>
           <li>Email or communication providers used for support and account follow-up, if configured.</li>
           <li>Security or troubleshooting providers needed to protect the website or resolve operational issues.</li>

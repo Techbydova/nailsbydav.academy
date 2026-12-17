@@ -1,17 +1,5 @@
 const academyEsc = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
-const academyPrice = course => {
-  if (course.price === null || course.price === undefined || course.price === '') return '';
-  const currency = course.currency || 'NGN';
-  if (currency === 'NGN') {
-    return `₦${new Intl.NumberFormat('en-NG', { maximumFractionDigits: 0 }).format(Number(course.price))}`;
-  }
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  }).format(Number(course.price));
-};
+const academyPrice = course => course.price === null || course.price === undefined || course.price === '' ? '' : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.price));
 const academyMeta = course => [course.duration, course.level, course.category].filter(Boolean);
 const academyStatus = (element, message, state = '') => {
   element.dataset.state = state;
@@ -35,7 +23,7 @@ async function getPublicCourse(path) {
 
 function courseCard(course) {
   const meta = academyMeta(course);
-  const price = academyPrice(course);
+  const monthlyPrice = academyPrice(course);
   const annualPrice = academyPrice({ ...course, price: course.annualPrice });
   const detailHref = `/course-details.html?id=${encodeURIComponent(course.id)}`;
   return `<article class="public-course-card">
@@ -43,7 +31,7 @@ function courseCard(course) {
     <div class="public-course-card-body">
       <h2>${academyEsc(course.title)}</h2>
       <p>${academyEsc(course.shortDescription || 'Course information coming soon.')}</p>
-      ${price ? `<strong>${academyEsc(price)}</strong>` : ''}
+      ${monthlyPrice ? `<strong>Monthly access: ${academyEsc(monthlyPrice)}</strong>` : ''}
       ${annualPrice ? `<strong>Annual access: ${academyEsc(annualPrice)}</strong>` : ''}
       ${meta.length ? `<ul class="course-card-meta">${meta.map(value => `<li>${academyEsc(value)}</li>`).join('')}</ul>` : ''}
       <div class="public-course-actions">
@@ -140,7 +128,6 @@ function renderCourseDetails(course) {
   const root = document.querySelector('#course-details');
   const meta = academyMeta(course);
   const price = academyPrice(course);
-  const annualPrice = academyPrice({ ...course, price: course.annualPrice });
   const overview = academySummaryText(course.overview || course.description || course.shortDescription || 'Course information coming soon.');
   const shortOverview = academySummaryText(course.shortDescription || course.description || overview);
   const requirements = academyListItems(course.requirements || []);
@@ -170,7 +157,6 @@ function renderCourseDetails(course) {
           <p class="course-overview">${academyEsc(shortOverview)}</p>
           ${meta.length ? `<ul class="course-detail-meta">${meta.map(value => `<li>${academyEsc(value)}</li>`).join('')}</ul>` : ''}
           ${price ? `<strong class="course-detail-price">${academyEsc(price)}</strong>` : ''}
-          ${annualPrice ? `<p>Annual access: ${academyEsc(annualPrice)}</p>` : ''}
           ${courseAction}
         </div>
         <img class="course-detail-image" src="${academyEsc(course.thumbnail || '/assets/gallery/image-01.jpg')}" alt="${academyEsc(course.title)} course">
