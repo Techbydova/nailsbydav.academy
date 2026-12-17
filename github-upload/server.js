@@ -37,6 +37,7 @@ const courseContentDir = path.join(dataDir, 'course-content');
 const bookingsFile = path.join(dataDir, 'bookings.json');
 const contactsFile = path.join(dataDir, 'contacts.json');
 const studentsFile = path.join(dataDir, 'students.json');
+const pendingRegistrationsFile = path.join(dataDir, 'pending-registrations.json');
 const coursesFile = path.join(dataDir, 'courses.json');
 const databaseUrl = String(process.env.DATABASE_URL || '').trim();
 const databasePool = databaseUrl ? new Pool({
@@ -117,7 +118,7 @@ async function initializeDatabase() {
     value jsonb NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT NOW()
   )`);
-  for (const [key, file] of [['students', studentsFile], ['bookings', bookingsFile], ['contacts', contactsFile]]) {
+  for (const [key, file] of [['students', studentsFile], ['pending-registrations', pendingRegistrationsFile], ['bookings', bookingsFile], ['contacts', contactsFile]]) {
     const result = await databasePool.query('SELECT value FROM nailsbydav_app_state WHERE key = $1', [key]);
     if (result.rowCount) databaseState.set(key, result.rows[0].value);
     else {
@@ -146,6 +147,11 @@ function currentStudent(request) {
   const session = sessions.get(cookie(request, 'nd_session'));
   if (!session || session.expiresAt < Date.now()) return null;
   return readJson(studentsFile, []).find(student => student.id === session.studentId) || null;
+}
+function currentPendingRegistration(request) {
+  const session = sessions.get(cookie(request, 'nd_session'));
+  if (!session || session.expiresAt < Date.now()) return null;
+  return readJson(pendingRegistrationsFile, []).find(registration => registration.id === session.studentId) || null;
 }
 function paystackSubscriptionCode(data) {
   return typeof data.subscription === 'string'
@@ -436,26 +442,25 @@ const server = http.createServer(async (request, response) => {
       if (!name || !/^\S+@\S+\.\S+$/.test(email) || !phone || !courses.some(course => course.id === selectedCourse && course.published && course.availableForEnrollment !== false) || password.length < 8) return sendJson(response, 400, { error: 'Please complete every field, choose a course, and use a password with at least 8 characters.' });
       const students = readJson(studentsFile, []);
       if (students.some(student => student.email === email)) return sendJson(response, 409, { error: 'An account already exists for this email. Please log in.' });
-      const student = {
-        id: `student_${crypto.randomUUID()}`,
+      const pendingRegistrations = readJson(pendingRegistrationsFile, []);
+      const existingRegistration = pendingRegistrations.find(registration => registration.email === email);
+      const registration = {
+        id: existingRegistration?.id || `student_${crypto.randomUUID()}`,
         name,
         email,
         phone,
         selectedCourse,
         billingCycle,
-        paymentStatus: 'pending',
         paymentProvider: 'paddle',
-        paddlePaymentConfirmed: false,
-        subscriptionStatus: 'PENDING',
-        subscriptionStartsAt: null,
-        subscriptionEndsAt: null,
         password: hashPassword(password),
-        progress: {},
-        createdAt: new Date().toISOString(),
-        lastLoginAt: new Date().toISOString()
+        createdAt: existingRegistration?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
       };
-      students.push(student); await writeJson(studentsFile, students); beginSession(response, student.id);
-      return sendJson(response, 201, { paymentRequired: true, user: studentView(student) });
+      const nextRegistrations = existingRegistration
+        ? pendingRegistrations.map(item => item.id === registration.id ? registration : item)
+        : [...pendingRegistrations, registration];
+      await writeJson(pendingRegistrationsFile, nextRegistrations); beginSession(response, registration.id);
+      return sendJson(response, 201, { paymentRequired: true, user: { id: registration.id, name: registration.name, email: registration.email } });
     } catch { return sendJson(response, 400, { error: 'We could not create your account. Please try again.' }); }
   }
   if (url.pathname === '/api/auth/login' && request.method === 'POST') {
@@ -472,10 +477,14 @@ const server = http.createServer(async (request, response) => {
     sessions.delete(cookie(request, 'nd_session')); response.setHeader('Set-Cookie', 'nd_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'); return sendJson(response, 200, { message: 'Signed out.' });
   }
   if (url.pathname === '/api/auth/me' && request.method === 'GET') {
-    const student = currentStudent(request); if (!student) return sendJson(response, 401, { error: 'Please log in.' }); if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before entering the Student Area.', paymentRequired: true }); return sendJson(response, 200, { user: studentView(student) });
+    const student = currentStudent(request);
+    if (!student && currentPendingRegistration(request)) return sendJson(response, 402, { error: 'Complete a successful subscription before your student account is created.', paymentRequired: true });
+    if (!student) return sendJson(response, 401, { error: 'Please log in.' });
+    if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before entering the Student Area.', paymentRequired: true });
+    return sendJson(response, 200, { user: studentView(student) });
   }
   if (url.pathname === '/api/paddle/checkout' && request.method === 'GET') {
-    const student = currentStudent(request);
+    const student = currentStudent(request) || currentPendingRegistration(request);
     if (!student) return sendJson(response, 401, { error: 'Please register or log in before subscribing.' });
     if (!['sandbox', 'production'].includes(paddleEnvironment)) return sendJson(response, 503, { error: 'PADDLE_ENVIRONMENT must be set to sandbox or production.' });
     if (!paddleClientToken) return sendJson(response, 503, { error: 'Paddle checkout is not configured yet. Add PADDLE_CLIENT_TOKEN to the server environment.' });
@@ -516,6 +525,7 @@ const server = http.createServer(async (request, response) => {
         .find(Boolean);
       const coursePlan = priceId ? getCourseByPaddlePriceId(priceId, paddleEnvironment) : null;
       const students = readJson(studentsFile, []);
+      const pendingRegistrations = readJson(pendingRegistrationsFile, []);
       const customStudentIndex = customData.studentId ? students.findIndex(item => item.id === customData.studentId) : -1;
       const subscriptionStudentIndex = subscriptionId ? students.findIndex(item => item.paddleSubscriptionId === subscriptionId) : -1;
       const emailStudentIndex = customerEmail ? students.findIndex(item => item.email === customerEmail) : -1;
@@ -524,15 +534,44 @@ const server = http.createServer(async (request, response) => {
           (subscriptionStudentIndex >= 0 && emailStudentIndex >= 0 && subscriptionStudentIndex !== emailStudentIndex)) {
         return sendJson(response, 400, { error: 'Paddle webhook student and subscription did not match.' });
       }
-      const index = customStudentIndex >= 0 ? customStudentIndex : subscriptionStudentIndex >= 0 ? subscriptionStudentIndex : emailStudentIndex;
-      if (index < 0) return sendJson(response, 200, { received: true });
+      let index = customStudentIndex >= 0 ? customStudentIndex : subscriptionStudentIndex >= 0 ? subscriptionStudentIndex : emailStudentIndex;
+      let createdFromPendingRegistration = false;
+      let matchedPendingRegistration = null;
+      if (index < 0) {
+        if (eventType !== 'transaction.completed' || String(data.status || '').toLowerCase() !== 'completed' || !coursePlan || !subscriptionId || !customerEmail) {
+          return sendJson(response, 200, { received: true });
+        }
+        const pendingById = customData.studentId
+          ? pendingRegistrations.find(registration => registration.id === customData.studentId)
+          : null;
+        matchedPendingRegistration = pendingById || pendingRegistrations.find(registration => registration.email === customerEmail) || null;
+        if (!matchedPendingRegistration || matchedPendingRegistration.email !== customerEmail) return sendJson(response, 200, { received: true });
+        if ((customData.courseId && customData.courseId !== coursePlan.courseId) ||
+            (customData.billingCycle && customData.billingCycle !== coursePlan.billingCycle) ||
+            matchedPendingRegistration.selectedCourse !== coursePlan.courseId ||
+            matchedPendingRegistration.billingCycle !== coursePlan.billingCycle) {
+          return sendJson(response, 400, { error: 'Paddle webhook price details did not match the pending registration.' });
+        }
+        students.push({
+          ...matchedPendingRegistration,
+          paymentStatus: 'PENDING',
+          paddlePaymentConfirmed: false,
+          subscriptionStatus: 'PENDING',
+          subscriptionStartsAt: null,
+          subscriptionEndsAt: null,
+          progress: {},
+          lastLoginAt: new Date().toISOString()
+        });
+        index = students.length - 1;
+        createdFromPendingRegistration = true;
+      }
 
       const student = students[index];
       const expectedCourse = coursePlan?.courseId || student.selectedCourse;
       const expectedCycle = coursePlan?.billingCycle || student.billingCycle;
       const existingSubscription = Boolean(subscriptionId && student.paddleSubscriptionId === subscriptionId);
       if (coursePlan && (
-        (customData.studentId && customData.studentId !== student.id) ||
+        (customStudentIndex >= 0 && customData.studentId && customData.studentId !== student.id) ||
         (customData.courseId && customData.courseId !== coursePlan.courseId) ||
         (customData.billingCycle && customData.billingCycle !== coursePlan.billingCycle) ||
         (existingSubscription && student.paddlePriceId && student.paddlePriceId !== priceId) ||
@@ -601,6 +640,9 @@ const server = http.createServer(async (request, response) => {
       student.paddleEventIds = [...processedEvents, event.event_id].slice(-500);
       students[index] = student;
       await writeJson(studentsFile, students);
+      if (createdFromPendingRegistration && matchedPendingRegistration) {
+        await writeJson(pendingRegistrationsFile, pendingRegistrations.filter(registration => registration.id !== matchedPendingRegistration.id));
+      }
       return sendJson(response, 200, { received: true });
     } catch (error) {
       return sendJson(response, 400, { error: `Invalid Paddle webhook: ${error.message}` });
