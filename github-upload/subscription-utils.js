@@ -38,7 +38,7 @@ const PADDLE_SANDBOX_PRICE_IDS = {
 
 function getPaddlePriceId(courseId, billingCycle, environment = process.env.PADDLE_ENVIRONMENT || 'sandbox', overrides = process.env) {
   if (!['monthly', 'annual'].includes(billingCycle)) return '';
-  const key = `PADDLE_PRICE_${String(courseId).replace(/[^a-z0-9]/gi, '_').toUpperCase()}_${billingCycle.toUpperCase()}`;
+  const key = 'PADDLE_PRICE_' + String(courseId).replace(/[^a-z0-9]/gi, '_').toUpperCase() + '_' + billingCycle.toUpperCase();
   const override = String(overrides[key] || '').trim();
   if (override) return override;
   return environment === 'sandbox' ? PADDLE_SANDBOX_PRICE_IDS[courseId]?.[billingCycle] || '' : '';
@@ -63,9 +63,12 @@ function verifyPaddleSignature(rawBody, header, secret, now = Date.now()) {
   const timestamp = parts.find(part => part.startsWith('ts='))?.slice(3);
   const signatures = parts.filter(part => part.startsWith('h1=')).map(part => part.slice(3));
   const timestampSeconds = Number(timestamp);
-  if (!Number.isSafeInteger(timestampSeconds) || Math.abs(now / 1000 - timestampSeconds) > 5) return false;
+  // Render free instances may take tens of seconds to wake while Paddle's
+  // signed request waits at the platform proxy. Bound the freshness window
+  // to tolerate wake delays while limiting replay exposure.
+  if (!Number.isSafeInteger(timestampSeconds) || Math.abs(now / 1000 - timestampSeconds) > 300) return false;
 
-  const payload = Buffer.concat([Buffer.from(`${timestamp}:`), rawBody]);
+  const payload = Buffer.concat([Buffer.from(String(timestamp) + ':'), rawBody]);
   const expected = crypto.createHmac('sha256', secret).update(payload).digest();
   return signatures.some(signature => {
     if (!/^[a-f0-9]{64}$/i.test(signature)) return false;
