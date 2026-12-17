@@ -34,6 +34,8 @@ imports matching JSON records only when a database record is absent. Set the
 Supabase connection string as the `DATABASE_URL` secret in Render; never commit
 it. Production startup fails if this setting is missing, so requests cannot
 silently write account data to Render's temporary filesystem.
+The bundled Supabase root CA is used to verify TLS certificates for database
+connections.
 
 The six Sandbox price IDs created for Beginner, Intermediate, and Master
 monthly and annual subscriptions are configured in `subscription-utils.js`.
