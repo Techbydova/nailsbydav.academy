@@ -438,6 +438,7 @@ const server = http.createServer(async (request, response) => {
     try {
       const body = await readBody(request);
       const name = String(body.name || '').trim(), email = String(body.email || '').trim().toLowerCase(), phone = String(body.phone || '').trim(), password = String(body.password || ''), selectedCourse = String(body.course || '').trim(), billingCycle = String(body.billingCycle || 'monthly').trim().toLowerCase();
+      if (body.termsAccepted !== true) return sendJson(response, 400, { error: 'Please agree to the Terms of Service and Privacy Policy before creating an account.' });
       if (!['monthly', 'annual'].includes(billingCycle)) return sendJson(response, 400, { error: 'Please choose a valid billing cycle.' });
       if (!name || !/^\S+@\S+\.\S+$/.test(email) || !phone || !courses.some(course => course.id === selectedCourse && course.published && course.availableForEnrollment !== false) || password.length < 8) return sendJson(response, 400, { error: 'Please complete every field, choose a course, and use a password with at least 8 characters.' });
       const students = readJson(studentsFile, []);
@@ -452,6 +453,9 @@ const server = http.createServer(async (request, response) => {
         selectedCourse,
         billingCycle,
         paymentProvider: 'paddle',
+        termsAccepted: true,
+        termsAcceptedAt: new Date().toISOString(),
+        termsVersion: '2026-10-13',
         password: hashPassword(password),
         createdAt: existingRegistration?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString()
