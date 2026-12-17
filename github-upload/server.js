@@ -3,6 +3,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
+const {
+  hasPaidForAccess: hasPaid,
+  getSubscriptionPeriodEnd,
+  getPaddlePriceId,
+  getCourseByPaddlePriceId,
+  verifyPaddleSignature
+} = require('./subscription-utils');
 
 function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -35,8 +42,9 @@ fs.mkdirSync(courseContentDir, { recursive: true });
 const sessions = new Map();
 const port = Number(process.env.PORT) || 3000;
 const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY || '';
-const paystackCurrency = (process.env.PAYSTACK_CURRENCY || 'NGN').toUpperCase();
-const publicBaseUrl = process.env.PUBLIC_BASE_URL || `http://localhost:${port}`;
+const paddleEnvironment = String(process.env.PADDLE_ENVIRONMENT || 'sandbox').trim().toLowerCase();
+const paddleClientToken = String(process.env.PADDLE_CLIENT_TOKEN || '').trim();
+const paddleWebhookSecret = String(process.env.PADDLE_WEBHOOK_SECRET || '').trim();
 const courses = readJson(coursesFile, []);
 
 const services = [
@@ -91,44 +99,13 @@ function currentStudent(request) {
   if (!session || session.expiresAt < Date.now()) return null;
   return readJson(studentsFile, []).find(student => student.id === session.studentId) || null;
 }
-function hasPaid(student) {
-  if (student?.subscriptionEndsAt) return new Date(student.subscriptionEndsAt).getTime() > Date.now();
-  return String(student?.paymentStatus || '').toUpperCase() === 'COMPLETE';
-}
-function paymentCheckoutUrl(student) {
-  return `/api/paystack/checkout?course=${encodeURIComponent(student.selectedCourse || 'beginner')}&billing=${encodeURIComponent(student.billingCycle || 'monthly')}`;
-}
-function getPaystackPlanCode(courseId, billingCycle) {
-  const courseKey = { beginner: 'BEGINNER', advanced: 'ADVANCED', masterclass: 'MASTERCLASS' }[courseId];
-  return courseKey ? process.env[`PAYSTACK_PLAN_${courseKey}_${billingCycle.toUpperCase()}`] || '' : '';
-}
-function subscriptionPeriodEnd(start, billingCycle) {
-  const end = new Date(start);
-  const day = end.getUTCDate();
-  end.setUTCDate(1);
-  end.setUTCMonth(end.getUTCMonth() + (billingCycle === 'annual' ? 12 : 1));
-  const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1, 0)).getUTCDate();
-  end.setUTCDate(Math.min(day, lastDay));
-  return end;
-}
-function getPaystackSubscriptionCode(data) {
+function paystackSubscriptionCode(data) {
   return typeof data.subscription === 'string'
     ? data.subscription
     : data.subscription?.subscription_code || data.subscription_code || '';
 }
-function getPaystackEventPlanCode(data) {
+function paystackEventPlanCode(data) {
   return typeof data.plan === 'string' ? data.plan : data.plan?.plan_code || data.plan_code || '';
-}
-function formatCurrency(amount, currency) {
-  if (currency === 'NGN') {
-    return `₦${new Intl.NumberFormat('en-NG', { maximumFractionDigits: 0 }).format(Number(amount))}`;
-  }
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(Number(amount));
 }
 function courseById(id) {
   return courses.find(course => course.id === id);
@@ -176,8 +153,8 @@ function publicCourse(course) {
     price: course.price,
     annualPrice: course.annualPrice,
     currency: course.currency,
-    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : formatCurrency(course.price, course.currency || paystackCurrency),
-    displayAnnualPrice: course.annualPrice === null || course.annualPrice === undefined || course.annualPrice === '' ? null : formatCurrency(course.annualPrice, course.currency || paystackCurrency),
+    displayPrice: course.price === null || course.price === undefined || course.price === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.price)),
+    displayAnnualPrice: course.annualPrice === null || course.annualPrice === undefined || course.annualPrice === '' ? null : new Intl.NumberFormat('en-US', { style: 'currency', currency: course.currency || 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(course.annualPrice)),
     duration: course.duration,
     level: course.level,
     category: course.category,
@@ -219,8 +196,9 @@ function studentView(student) {
   const selectedCourse = student.selectedCourse && allCourseIds.includes(student.selectedCourse) ? student.selectedCourse : 'beginner';
   const courseIds = [selectedCourse];
   const paymentStatus = String(student.paymentStatus || 'pending').toUpperCase();
+  const subscriptionStatus = String(student.subscriptionStatus || (hasPaid(student) ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
   const paidCourse = hasPaid(student) ? selectedCourse : null;
-  return { id: student.id, name: student.name, email: student.email, phone: student.phone || '', selectedCourse, paymentStatus, materials: paidCourse ? courseById(paidCourse)?.materials || [] : [], courses: courseIds.map((id, index) => {
+  return { id: student.id, name: student.name, email: student.email, phone: student.phone || '', selectedCourse, paymentStatus, subscriptionStatus, subscriptionEndsAt: student.subscriptionEndsAt || null, materials: paidCourse ? courseById(paidCourse)?.materials || [] : [], courses: courseIds.map((id, index) => {
     const course = courseById(id);
     const completed = Boolean(student.progress && student.progress[id]);
     const previousComplete = index === 0 || Boolean(student.progress && student.progress[courseIds[index - 1]]);
@@ -412,9 +390,26 @@ const server = http.createServer(async (request, response) => {
       if (!name || !/^\S+@\S+\.\S+$/.test(email) || !phone || !courses.some(course => course.id === selectedCourse && course.published && course.availableForEnrollment !== false) || password.length < 8) return sendJson(response, 400, { error: 'Please complete every field, choose a course, and use a password with at least 8 characters.' });
       const students = readJson(studentsFile, []);
       if (students.some(student => student.email === email)) return sendJson(response, 409, { error: 'An account already exists for this email. Please log in.' });
-      const student = { id: `student_${crypto.randomUUID()}`, name, email, phone, selectedCourse, billingCycle, paymentStatus: 'pending', password: hashPassword(password), progress: {}, createdAt: new Date().toISOString(), lastLoginAt: new Date().toISOString() };
+      const student = {
+        id: `student_${crypto.randomUUID()}`,
+        name,
+        email,
+        phone,
+        selectedCourse,
+        billingCycle,
+        paymentStatus: 'pending',
+        paymentProvider: 'paddle',
+        paddlePaymentConfirmed: false,
+        subscriptionStatus: 'PENDING',
+        subscriptionStartsAt: null,
+        subscriptionEndsAt: null,
+        password: hashPassword(password),
+        progress: {},
+        createdAt: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString()
+      };
       students.push(student); writeJson(studentsFile, students); beginSession(response, student.id);
-      return sendJson(response, 201, { paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student), user: studentView(student) });
+      return sendJson(response, 201, { paymentRequired: true, user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not create your account. Please try again.' }); }
   }
   if (url.pathname === '/api/auth/login' && request.method === 'POST') {
@@ -423,7 +418,7 @@ const server = http.createServer(async (request, response) => {
       const students = readJson(studentsFile, []), student = students.find(item => item.email === email);
       if (!student || !passwordMatches(password, student)) return sendJson(response, 401, { error: 'The email or password is incorrect.' });
       student.lastLoginAt = new Date().toISOString(); writeJson(studentsFile, students); beginSession(response, student.id);
-      if (!hasPaid(student)) return sendJson(response, 402, { error: 'Payment is required before entering the Student Area.', paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student) });
+      if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before entering the Student Area.', paymentRequired: true });
       return sendJson(response, 200, { user: studentView(student) });
     } catch { return sendJson(response, 400, { error: 'We could not sign you in. Please try again.' }); }
   }
@@ -431,51 +426,134 @@ const server = http.createServer(async (request, response) => {
     sessions.delete(cookie(request, 'nd_session')); response.setHeader('Set-Cookie', 'nd_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'); return sendJson(response, 200, { message: 'Signed out.' });
   }
   if (url.pathname === '/api/auth/me' && request.method === 'GET') {
-    const student = currentStudent(request); if (!student) return sendJson(response, 401, { error: 'Please log in.' }); if (!hasPaid(student)) return sendJson(response, 402, { error: 'Payment is required before entering the Student Area.', paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student) }); return sendJson(response, 200, { user: studentView(student) });
+    const student = currentStudent(request); if (!student) return sendJson(response, 401, { error: 'Please log in.' }); if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before entering the Student Area.', paymentRequired: true }); return sendJson(response, 200, { user: studentView(student) });
   }
-  if (url.pathname === '/api/paystack/checkout' && request.method === 'GET') {
-    const student = currentStudent(request), course = url.searchParams.get('course') || student?.selectedCourse || 'beginner', billingCycle = (url.searchParams.get('billing') || student?.billingCycle || 'monthly').toLowerCase();
-    if (!student) return sendJson(response, 401, { error: 'Please register or log in before paying.' });
-    if (!['monthly', 'annual'].includes(billingCycle)) return sendJson(response, 400, { error: 'Please choose a valid billing cycle.' });
-    const selectedCourse = courseById(course);
-    const amount = Number(billingCycle === 'annual' ? selectedCourse?.annualPrice : selectedCourse?.price);
-    if (!selectedCourse?.published || selectedCourse.availableForEnrollment === false || !Number.isFinite(amount)) return sendJson(response, 400, { error: 'Course payment is unavailable.' });
-    if (paystackCurrency !== 'NGN' || selectedCourse.currency !== 'NGN') return sendJson(response, 503, { error: 'Paystack checkout currency must be NGN to match the published prices.' });
-    if (!paystackSecretKey) return sendJson(response, 503, { error: 'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY to the server environment.' });
-    const planEnvironmentKey = `PAYSTACK_PLAN_${({ beginner: 'BEGINNER', advanced: 'ADVANCED', masterclass: 'MASTERCLASS' })[course]}_${billingCycle.toUpperCase()}`;
-    const paystackPlanCode = getPaystackPlanCode(course, billingCycle);
-    if (!paystackPlanCode) return sendJson(response, 503, { error: `${billingCycle} NGN billing is not configured for this course. Set ${planEnvironmentKey} to its NGN Paystack plan code.` });
+  if (url.pathname === '/api/paddle/checkout' && request.method === 'GET') {
+    const student = currentStudent(request);
+    if (!student) return sendJson(response, 401, { error: 'Please register or log in before subscribing.' });
+    if (!['sandbox', 'production'].includes(paddleEnvironment)) return sendJson(response, 503, { error: 'PADDLE_ENVIRONMENT must be set to sandbox or production.' });
+    if (!paddleClientToken) return sendJson(response, 503, { error: 'Paddle checkout is not configured yet. Add PADDLE_CLIENT_TOKEN to the server environment.' });
+    const courseId = student.selectedCourse || 'beginner';
+    const billingCycle = student.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const selectedCourse = courseById(courseId);
+    if (!selectedCourse?.published || selectedCourse.availableForEnrollment === false) return sendJson(response, 400, { error: 'Subscription is unavailable for this course.' });
+    const priceId = getPaddlePriceId(courseId, billingCycle, paddleEnvironment);
+    if (!priceId) return sendJson(response, 503, { error: `Paddle ${billingCycle} price is not configured for this course.` });
+    return sendJson(response, 200, {
+      environment: paddleEnvironment,
+      clientToken: paddleClientToken,
+      priceId,
+      email: student.email,
+      customData: { studentId: student.id, courseId, billingCycle }
+    });
+  }
+  if (url.pathname === '/api/paddle/webhook' && request.method === 'POST') {
+    if (!paddleWebhookSecret) return sendJson(response, 503, { error: 'Paddle webhook is not configured. Add PADDLE_WEBHOOK_SECRET to the server environment.' });
     try {
-      const reference = `nd_${student.id}_${Date.now()}`;
-      const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${paystackSecretKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: student.email,
-          plan: paystackPlanCode,
-          reference,
-          callback_url: `${publicBaseUrl}/student-dashboard.html?payment=success`,
-          metadata: { studentId: student.id, course, billingCycle, amount: Math.round(amount * 100), currency: 'NGN' },
-        }),
-      });
-      const payment = await paystackResponse.json();
-      if (!paystackResponse.ok || !payment.status || !payment.data?.authorization_url) {
-        throw new Error(payment.message || 'Paystack rejected the transaction.');
+      const raw = await readRawBody(request);
+      if (!verifyPaddleSignature(raw, request.headers['paddle-signature'], paddleWebhookSecret)) {
+        return sendJson(response, 400, { error: 'Invalid Paddle webhook signature.' });
       }
+
+      const event = JSON.parse(raw.toString('utf8'));
+      const eventType = String(event.event_type || '');
+      const supportedEvents = ['transaction.completed', 'subscription.created', 'subscription.updated', 'subscription.canceled'];
+      if (!supportedEvents.includes(eventType)) return sendJson(response, 200, { received: true });
+      if (!event.event_id || !event.occurred_at || !event.data) return sendJson(response, 400, { error: 'Paddle webhook event is missing required fields.' });
+
+      const data = event.data;
+      const customData = data.custom_data || {};
+      const subscriptionId = eventType.startsWith('subscription.') ? data.id : data.subscription_id;
+      const priceId = (Array.isArray(data.items) ? data.items : [])
+        .map(item => item.price_id || item.price?.id)
+        .find(Boolean);
+      const coursePlan = priceId ? getCourseByPaddlePriceId(priceId, paddleEnvironment) : null;
       const students = readJson(studentsFile, []);
-      writeJson(studentsFile, students.map(item => item.id === student.id ? {
-        ...item,
-        selectedCourse: course,
-        billingCycle,
-        paystackReference: reference,
-        paystackExpectedAmount: Math.round(amount * 100),
-        paystackExpectedCurrency: 'NGN',
-        paystackPlanCode,
-      } : item));
-      response.writeHead(303, { Location: payment.data.authorization_url });
-      return response.end();
+      const customStudentIndex = customData.studentId ? students.findIndex(item => item.id === customData.studentId) : -1;
+      const subscriptionStudentIndex = subscriptionId ? students.findIndex(item => item.paddleSubscriptionId === subscriptionId) : -1;
+      if (customStudentIndex >= 0 && subscriptionStudentIndex >= 0 && customStudentIndex !== subscriptionStudentIndex) {
+        return sendJson(response, 400, { error: 'Paddle webhook student and subscription did not match.' });
+      }
+      const index = customStudentIndex >= 0 ? customStudentIndex : subscriptionStudentIndex;
+      if (index < 0) return sendJson(response, 200, { received: true });
+
+      const student = students[index];
+      const expectedCourse = coursePlan?.courseId || student.selectedCourse;
+      const expectedCycle = coursePlan?.billingCycle || student.billingCycle;
+      const existingSubscription = Boolean(subscriptionId && student.paddleSubscriptionId === subscriptionId);
+      if (coursePlan && (
+        (customData.studentId && customData.studentId !== student.id) ||
+        (customData.courseId && customData.courseId !== coursePlan.courseId) ||
+        (customData.billingCycle && customData.billingCycle !== coursePlan.billingCycle) ||
+        (existingSubscription && student.paddlePriceId && student.paddlePriceId !== priceId) ||
+        (eventType === 'transaction.completed' && !existingSubscription &&
+          (student.selectedCourse !== expectedCourse || student.billingCycle !== expectedCycle))
+      )) {
+        return sendJson(response, 400, { error: 'Paddle webhook price details did not match the student subscription.' });
+      }
+
+      const occurredAt = new Date(event.occurred_at);
+      if (Number.isNaN(occurredAt.getTime())) return sendJson(response, 400, { error: 'Paddle webhook event has an invalid occurred_at timestamp.' });
+      const processedEvents = Array.isArray(student.paddleEventIds) ? student.paddleEventIds : [];
+      if (processedEvents.includes(event.event_id)) return sendJson(response, 200, { received: true, duplicate: true });
+
+      const previousEventAt = Date.parse(student.paddleLastEventAt || '');
+      const isStaleEvent = Number.isFinite(previousEventAt) && occurredAt.getTime() < previousEventAt;
+      if (!isStaleEvent || eventType === 'transaction.completed') {
+        if (subscriptionId) student.paddleSubscriptionId = subscriptionId;
+        if (priceId && coursePlan) student.paddlePriceId = priceId;
+
+        if (eventType === 'transaction.completed') {
+          if (!coursePlan || !subscriptionId) return sendJson(response, 400, { error: 'Paddle transaction did not include a recognized subscription price.' });
+          const previousPaddlePaymentConfirmed = Boolean(student.paddlePaymentConfirmed);
+          student.paymentProvider = 'paddle';
+          student.paymentStatus = 'COMPLETE';
+          student.paymentReference = data.id;
+          student.paddleCustomerId = data.customer_id || student.paddleCustomerId || null;
+          student.paddlePaymentConfirmed = true;
+          if (!isStaleEvent) {
+            const now = new Date();
+            const billingPeriodEnd = Date.parse(data.billing_period?.ends_at || '');
+            const existingEnd = new Date(student.subscriptionEndsAt || 0);
+            const periodStart = previousPaddlePaymentConfirmed && existingEnd.getTime() > now.getTime() ? existingEnd : now;
+            const expiresAt = Number.isFinite(billingPeriodEnd) && billingPeriodEnd > now.getTime()
+              ? new Date(billingPeriodEnd)
+              : getSubscriptionPeriodEnd(periodStart, coursePlan.billingCycle);
+            student.selectedCourse = coursePlan.courseId;
+            student.billingCycle = coursePlan.billingCycle;
+            student.subscriptionBillingCycle = coursePlan.billingCycle;
+            student.subscriptionStatus = 'ACTIVE';
+            student.subscriptionStartsAt = student.subscriptionStartsAt || data.billing_period?.starts_at || now.toISOString();
+            student.subscriptionEndsAt = expiresAt.toISOString();
+          }
+        } else if (eventType === 'subscription.created' || eventType === 'subscription.updated' || eventType === 'subscription.canceled') {
+          if (coursePlan && student.selectedCourse && student.selectedCourse !== expectedCourse) {
+            return sendJson(response, 400, { error: 'Paddle subscription course did not match the student enrollment.' });
+          }
+          student.paymentProvider = 'paddle';
+          const status = String(data.status || (eventType === 'subscription.canceled' ? 'canceled' : '')).toLowerCase();
+          const scheduledCancelAt = data.scheduled_change?.action === 'cancel' ? Date.parse(data.scheduled_change.effective_at || '') : NaN;
+          const currentPeriodEnd = Date.parse(data.current_billing_period?.ends_at || '');
+          if (Number.isFinite(scheduledCancelAt) && scheduledCancelAt > Date.now()) {
+            student.subscriptionStatus = 'ACTIVE';
+            student.subscriptionEndsAt = new Date(scheduledCancelAt).toISOString();
+          } else if (status === 'canceled' || status === 'paused') {
+            student.subscriptionStatus = status.toUpperCase();
+            student.subscriptionEndsAt = new Date().toISOString();
+          } else {
+            if (status) student.subscriptionStatus = status.toUpperCase();
+            if (Number.isFinite(currentPeriodEnd)) student.subscriptionEndsAt = new Date(currentPeriodEnd).toISOString();
+          }
+        }
+
+        if (!isStaleEvent) student.paddleLastEventAt = occurredAt.toISOString();
+      }
+      student.paddleEventIds = [...processedEvents, event.event_id].slice(-500);
+      students[index] = student;
+      writeJson(studentsFile, students);
+      return sendJson(response, 200, { received: true });
     } catch (error) {
-      return sendJson(response, 502, { error: `Paystack checkout could not be started: ${error.message}` });
+      return sendJson(response, 400, { error: `Invalid Paddle webhook: ${error.message}` });
     }
   }
   if (url.pathname === '/api/paystack/webhook' && request.method === 'POST') {
@@ -488,8 +566,8 @@ const server = http.createServer(async (request, response) => {
       }
       const event = JSON.parse(raw.toString('utf8'));
       if (event.event === 'subscription.create') {
-        const planCode = getPaystackEventPlanCode(event.data || {});
-        const subscriptionCode = getPaystackSubscriptionCode(event.data || {});
+        const planCode = paystackEventPlanCode(event.data || {});
+        const subscriptionCode = paystackSubscriptionCode(event.data || {});
         const email = String(event.data?.customer?.email || '').toLowerCase();
         if (planCode && subscriptionCode && email) {
           const students = readJson(studentsFile, []);
@@ -505,8 +583,8 @@ const server = http.createServer(async (request, response) => {
       }
       if (event.event === 'charge.success' && event.data?.status === 'success') {
         const students = readJson(studentsFile, []);
-        const subscriptionCode = getPaystackSubscriptionCode(event.data);
-        const eventPlanCode = getPaystackEventPlanCode(event.data);
+        const subscriptionCode = paystackSubscriptionCode(event.data);
+        const eventPlanCode = paystackEventPlanCode(event.data);
         let index = students.findIndex(item => item.paystackReference === event.data.reference);
         const isInitialPayment = index >= 0;
         if (!isInitialPayment && subscriptionCode) {
@@ -526,28 +604,22 @@ const server = http.createServer(async (request, response) => {
           const metadataMatches = !isInitialPayment || (
             event.data.metadata?.studentId === student.id &&
             event.data.metadata?.course === student.selectedCourse &&
-            event.data.metadata?.billingCycle === student.billingCycle &&
-            Number(event.data.metadata?.amount) === Number(student.paystackExpectedAmount) &&
-            String(event.data.metadata?.currency || '').toUpperCase() === 'NGN'
+            event.data.metadata?.billingCycle === student.billingCycle
           );
-          if (Number(event.data.amount) !== Number(expectedAmount) ||
-              String(event.data.currency || '').toUpperCase() !== String(expectedCurrency || '').toUpperCase() ||
-              !metadataMatches ||
-              (eventPlanCode && eventPlanCode !== student.paystackPlanCode)) {
-            return sendJson(response, 400, { error: 'Paystack payment details did not match the pending subscription.' });
+          if (Number(event.data.amount) !== Number(expectedAmount) || String(event.data.currency || '').toUpperCase() !== String(expectedCurrency || '').toUpperCase() || !metadataMatches || (eventPlanCode && eventPlanCode !== student.paystackPlanCode)) {
+            return sendJson(response, 400, { error: 'Paystack payment details did not match the pending checkout.' });
           }
-
           const now = new Date();
           const billingCycle = student.billingCycle === 'annual' ? 'annual' : 'monthly';
           const existingEnd = new Date(student.subscriptionEndsAt || 0);
           const periodStart = !isInitialPayment && existingEnd.getTime() > now.getTime() ? existingEnd : now;
-          const expires = subscriptionPeriodEnd(periodStart, billingCycle);
+          const expires = getSubscriptionPeriodEnd(periodStart, billingCycle);
+          students[index].paymentStatus = 'COMPLETE';
           students[index].subscriptionStatus = 'ACTIVE';
           students[index].subscriptionStartsAt = students[index].subscriptionStartsAt || now.toISOString();
           students[index].subscriptionEndsAt = expires.toISOString();
-          students[index].subscriptionBillingCycle = billingCycle;
-          students[index].paymentStatus = 'COMPLETE';
           students[index].paymentReference = event.data.reference;
+          students[index].subscriptionBillingCycle = billingCycle;
           if (subscriptionCode) students[index].paystackSubscriptionCode = subscriptionCode;
           if (isInitialPayment) {
             students[index].paystackSubscriptionExpectedAmount = student.paystackExpectedAmount;
@@ -584,7 +656,7 @@ const server = http.createServer(async (request, response) => {
   if (completeMatch && request.method === 'POST') {
     const student = currentStudent(request), courseId = completeMatch[1], order = courses.map(course => course.id);
     if (!student) return sendJson(response, 401, { error: 'Please log in to update progress.' });
-    if (!hasPaid(student)) return sendJson(response, 402, { error: 'Payment is required before continuing your course.', paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student) });
+    if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before continuing your course.', paymentRequired: true });
     const position = order.indexOf(courseId);
     const course = courseById(courseId), lessonCount = courseLessonCount(course);
     if (!course?.published || position < 0 || (student.selectedCourse && student.selectedCourse !== courseId)) return sendJson(response, 403, { error: 'This course is not part of your enrollment.' });
@@ -601,7 +673,7 @@ const server = http.createServer(async (request, response) => {
   if (lessonCompleteMatch && request.method === 'POST') {
     const student = currentStudent(request), courseId = lessonCompleteMatch[1], lessonNumber = Number(lessonCompleteMatch[2]);
     if (!student) return sendJson(response, 401, { error: 'Please log in to update progress.' });
-    if (!hasPaid(student)) return sendJson(response, 402, { error: 'Payment is required before continuing your course.', paymentRequired: true, checkoutUrl: paymentCheckoutUrl(student) });
+    if (!hasPaid(student)) return sendJson(response, 402, { error: 'An active subscription is required before continuing your course.', paymentRequired: true });
     const course = courseById(courseId), lessonCount = courseLessonCount(course);
     if (!course?.published || (student.selectedCourse && student.selectedCourse !== courseId)) return sendJson(response, 403, { error: 'This lesson is not part of your enrollment.' });
     if (lessonNumber < 1 || lessonNumber > lessonCount) return sendJson(response, 400, { error: 'Lesson not found.' });

@@ -14,35 +14,36 @@ Open http://localhost:3000.
 
 ## Student payments
 
-Student signup creates a pending account and redirects to Paystack Checkout. The
-Student Area and all course progress endpoints remain locked until Paystack sends
-the signed successful-payment webhook.
+New student enrollments use Paddle overlay checkout. Student access remains
+locked until the server receives and verifies Paddle's signed
+`transaction.completed` webhook. Paddle subscription events keep renewal and
+cancellation state in sync.
 
 Configure these environment variables before accepting payments:
 
 ```text
-PAYSTACK_SECRET_KEY=sk_test_your-secret-key
-PAYSTACK_CURRENCY=NGN
-PUBLIC_BASE_URL=https://nailsbydav.academy
-PAYSTACK_PLAN_BEGINNER_MONTHLY=plan_code_from_paystack
-PAYSTACK_PLAN_BEGINNER_ANNUAL=plan_code_from_paystack
-PAYSTACK_PLAN_ADVANCED_MONTHLY=plan_code_from_paystack
-PAYSTACK_PLAN_ADVANCED_ANNUAL=plan_code_from_paystack
-PAYSTACK_PLAN_MASTERCLASS_MONTHLY=plan_code_from_paystack
-PAYSTACK_PLAN_MASTERCLASS_ANNUAL=plan_code_from_paystack
+PADDLE_ENVIRONMENT=sandbox
+PADDLE_CLIENT_TOKEN=test_your-client-token
+PADDLE_WEBHOOK_SECRET=pdl_ntfset_your-notification-destination-secret
 ```
 
-Use your Paystack test secret key while testing. Create a webhook endpoint at
-`/api/paystack/webhook` in Paystack. Paystack signs webhook requests with your
-secret key; the server verifies that signature before granting access.
-`PUBLIC_BASE_URL` must be a public HTTPS URL for the payment callback.
-Use NGN subscription plans in Paystack with these amounts and intervals:
-Beginner NGN 8,640 monthly / NGN 103,680 annually, Intermediate NGN 10,340
-monthly / NGN 124,080 annually, and Master NGN 12,640 monthly / NGN 151,680
-annually. Set all six matching plan codes above in the server environment.
-`ADVANCED` is the Intermediate course ID and `MASTERCLASS` is the Master course
-ID. Checkout remains unavailable for a course and cycle until its matching NGN
-plan code is configured.
+The six Sandbox price IDs created for Beginner, Intermediate, and Master
+monthly and annual subscriptions are configured in `subscription-utils.js`.
+For a production account, set `PADDLE_ENVIRONMENT=production` and provide all
+six live price IDs using `PADDLE_PRICE_<COURSE>_<CYCLE>` variables, for example
+`PADDLE_PRICE_BEGINNER_MONTHLY` and `PADDLE_PRICE_ADVANCED_ANNUAL`.
+
+Create a notification destination at `/api/paddle/webhook` in Paddle and
+subscribe it to `transaction.completed`, `subscription.created`,
+`subscription.updated`, and `subscription.canceled`. Store the destination's
+endpoint secret as `PADDLE_WEBHOOK_SECRET`; the server verifies the
+`Paddle-Signature` header before changing student access. Never commit tokens or
+webhook secrets. Use Sandbox credentials and test prices before switching to
+production.
+
+The legacy `/api/paystack/webhook` endpoint remains available to process
+existing Paystack subscriptions during migration. New checkout sessions use
+Paddle; existing Paystack subscriptions are not automatically canceled.
 
 ## Backend routes
 
